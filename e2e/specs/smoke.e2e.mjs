@@ -48,7 +48,10 @@ describe("InterviewScribe desktop app", () => {
     await browser.waitUntil(
       async () => {
         const text = await $("main").getText();
-        return text.includes("Whisper Base (Q5_1)");
+        return (
+          text.includes("Whisper Base (Q5_1)") &&
+          text.includes("Prêt à transcrire hors connexion.")
+        );
       },
       {
         timeout: 45000,

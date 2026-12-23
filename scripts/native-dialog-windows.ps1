@@ -19,7 +19,12 @@ using System.Text;
 
 public class NativeDialog {
     [DllImport("user32.dll")]
-    public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    private static extern IntPtr FindWindow(string lpClassName, IntPtr lpWindowName);
+
+    // PowerShell can coerce $null to an empty title. Match any title.
+    public static IntPtr FindFileDialog() {
+        return FindWindow("#32770", IntPtr.Zero);
+    }
 
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -55,7 +60,7 @@ public class NativeDialog {
 $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
 $dialog = [IntPtr]::Zero
 while ((Get-Date) -lt $deadline) {
-    $dialog = [NativeDialog]::FindWindow("#32770", $null)
+    $dialog = [NativeDialog]::FindFileDialog()
     if ($dialog -ne [IntPtr]::Zero) { break }
     Start-Sleep -Milliseconds 300
 }

@@ -1,15 +1,19 @@
 name: Nightly qualification
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
   schedule:
-    - cron: "17 2 * * *"
+    # Explicit weekdays reactivate the inactive schedule at the same daily time.
+    - cron: "17 2 * * 0-6"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-qualification
+  group: nightly-qualification-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,6 +30,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf cmake clang libasound2-dev unzip
+      - name: Install Vulkan SDK
+        run: |
+          set -euo pipefail
+          codename=$(lsb_release -cs)
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc > /dev/null
+          sudo wget -qO "/etc/apt/sources.list.d/lunarg-vulkan-$codename.list" "https://packages.lunarg.com/vulkan/lunarg-vulkan-$codename.list"
+          sudo apt-get update
+          sudo apt-get install -y vulkan-sdk
+          echo "VULKAN_SDK=/usr" >> "$GITHUB_ENV"
+      - name: Verify Vulkan compiler and headers
+        run: |
+          glslc --version
+          test -f "$VULKAN_SDK/include/vulkan/vulkan.h"
       - run: pnpm install --frozen-lockfile
       - uses: actions/cache@v4
         with:
