@@ -5,7 +5,8 @@ on:
     paths:
       - ".github/workflows/nightly.yml"
   schedule:
-    - cron: "17 2 * * *"
+    # Explicit weekdays reactivate the inactive schedule at the same daily time.
+    - cron: "17 2 * * 0-6"
   workflow_dispatch:
 
 permissions:
