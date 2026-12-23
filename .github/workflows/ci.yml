@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -27,7 +27,7 @@ jobs:
       # src-tauri/Cargo.toml) needs a Vulkan SDK newer than this distro ships
       # (verified by a real failed build locally against Ubuntu 22.04's
       # package). LunarG's own repository, keyed off the runner's actual
-      # codename since `ubuntu-latest` can move (currently noble/24.04).
+      # codename to match the Linux E2E and release jobs (Jammy).
       - name: Install Vulkan SDK
         run: |
           set -euo pipefail
