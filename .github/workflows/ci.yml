@@ -100,6 +100,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Prepare bundled Whisper models (checksum verified)
         run: pnpm models:prepare
+      # ort-sys rc.10 copies runtime DLLs to all three Cargo output directories.
+      - name: Prepare ONNX Runtime DLL destinations
+        shell: pwsh
+        run: |
+          foreach ($dir in @('release', 'release/examples', 'release/deps')) {
+            New-Item -ItemType Directory -Force -Path "src-tauri/target/$dir" | Out-Null
+          }
       - name: Build the desktop installer (E2E test build - embedded WebDriver plugin included)
         env:
           VITE_WDIO_E2E: "true"
