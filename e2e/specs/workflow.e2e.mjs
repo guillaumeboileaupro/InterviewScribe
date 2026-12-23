@@ -44,27 +44,33 @@ describe("InterviewScribe core workflow", () => {
     await newInterview.waitForExist({ timeout: 10000 });
     await newInterview.click();
 
-    // KNOWN UNRESOLVED (found 12 septembre 2026, after fixing the page-
-    // navigation bug above): this next step - selecting "file" then finding
-    // "Choisir un fichier audio" - now fails in real CI with "element
-    // (button*=Choisir un fichier audio) still not existing after 10000ms".
-    // It was never reached before today (the navigation bug above always
-    // failed first), so this may be a second, separate pre-existing issue,
-    // not a regression from today's changes - not yet root-caused with a
-    // real local run (the release build needed for that is too slow to
-    // chase here). Worth a focused pass before trusting this test again.
-    const modeSelect = await $("select");
-    await modeSelect.waitForExist({ timeout: 10000 });
-    await modeSelect.selectByAttribute("value", "file");
+    // WebKit can select an option without firing the change event that
+    // React uses to render the next controls. Drive the real DOM select.
+    const selectValue = async (label, value) => {
+      const field = await $(`//label[contains(., "${label}")]/select`);
+      await field.waitForDisplayed({ timeout: 10000 });
+      await browser.execute(
+        (select, next) => {
+          if (!Array.from(select.options).some((item) => item.value === next)) {
+            throw new Error(`Missing option: ${next}`);
+          }
+          select.value = next;
+          select.dispatchEvent(new Event("input", { bubbles: true }));
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        },
+        field,
+        value,
+      );
+      await expect(field).toHaveValue(value);
+    };
 
-    // Base model: fastest of the now six bundled models, keeps this test
-    // reasonable to run repeatedly.
-    const modelSelect = await $('//label[contains(., "Modèle")]/select');
-    await modelSelect.waitForExist({ timeout: 10000 });
-    await modelSelect.selectByAttribute("value", "base");
+    await selectValue("Mode de capture", "file");
+    await selectValue("Modèle de transcription", "base");
 
-    const chooseButton = await $("button*=Choisir un fichier audio");
-    await chooseButton.waitForExist({ timeout: 10000 });
+    const chooseButton = await $(
+      '//button[normalize-space(.)="Choisir un fichier audio"]',
+    );
+    await chooseButton.waitForDisplayed({ timeout: 10000 });
     await chooseButton.click();
 
     await submitPathToNativeDialog(fixturePath);
