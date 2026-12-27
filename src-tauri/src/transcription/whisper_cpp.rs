@@ -5,6 +5,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 use super::{RawSegment, Transcriber};
 use crate::error::AppError;
+use crate::evaluation::TimedText;
 
 pub struct WhisperCppTranscriber {
     context: WhisperContext,
@@ -27,7 +28,8 @@ impl WhisperCppTranscriber {
 
 impl Transcriber for WhisperCppTranscriber {
     fn transcribe(&self, pcm: &[f32], language: Option<&str>) -> Result<Vec<RawSegment>, AppError> {
-        self.run(Self::base_params(language), pcm)
+        self.run(Self::base_params(language), pcm, false)
+            .map(|(segments, _)| segments)
     }
 }
 
@@ -54,10 +56,18 @@ impl WhisperCppTranscriber {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        // Request native token boundaries rather than interpolating word times
+        // from the duration of a segment.
+        params.set_token_timestamps(true);
         params
     }
 
-    fn run(&self, params: FullParams<'_, '_>, pcm: &[f32]) -> Result<Vec<RawSegment>, AppError> {
+    fn run(
+        &self,
+        params: FullParams<'_, '_>,
+        pcm: &[f32],
+        collect_word_timestamps: bool,
+    ) -> Result<(Vec<RawSegment>, Vec<TimedText>), AppError> {
         let mut state = self
             .context
             .create_state()
@@ -68,6 +78,7 @@ impl WhisperCppTranscriber {
             .map_err(|err| AppError::Transcription(format!("echec de la transcription: {err}")))?;
 
         let mut segments = Vec::new();
+        let mut words = Vec::new();
         for segment in state.as_iter() {
             let text = segment
                 .to_str_lossy()
@@ -77,6 +88,27 @@ impl WhisperCppTranscriber {
             if text.is_empty() {
                 continue;
             }
+            if collect_word_timestamps {
+                let mut tokens = Vec::new();
+                for index in 0..segment.n_tokens() {
+                    let token = segment
+                        .get_token(index)
+                        .ok_or_else(|| AppError::Transcription("missing Whisper token".into()))?;
+                    if token.token_id() >= self.context.token_eot() {
+                        continue;
+                    }
+                    let data = token.token_data();
+                    let bytes = token
+                        .to_bytes()
+                        .map_err(|err| AppError::Transcription(format!("invalid token: {err}")))?;
+                    tokens.push(TimedToken {
+                        bytes: bytes.to_vec(),
+                        start_ms: centiseconds_to_ms(data.t0),
+                        end_ms: centiseconds_to_ms(data.t1),
+                    });
+                }
+                words.extend(words_from_timed_tokens(&tokens)?);
+            }
             segments.push(RawSegment {
                 start_ms: centiseconds_to_ms(segment.start_timestamp()),
                 end_ms: centiseconds_to_ms(segment.end_timestamp()),
@@ -84,8 +116,60 @@ impl WhisperCppTranscriber {
                 confidence: Some(1.0 - segment.no_speech_probability() as f64),
             });
         }
-        Ok(segments)
+        Ok((segments, words))
     }
+}
+
+/// A native text token and its original audio interval.
+struct TimedToken {
+    bytes: Vec<u8>,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+/// Reassemble the UTF-8 token stream before splitting into words. Whisper's
+/// BPE tokens can split a word or even a UTF-8 character. Preserve the union
+/// of the original token intervals for each word, excluding punctuation and
+/// whitespace; never distribute text uniformly over a segment or a pause.
+fn words_from_timed_tokens(tokens: &[TimedToken]) -> Result<Vec<TimedText>, AppError> {
+    let mut bytes = Vec::new();
+    let mut timestamps = Vec::new();
+    for token in tokens {
+        bytes.extend_from_slice(&token.bytes);
+        timestamps.resize(bytes.len(), (token.start_ms, token.end_ms));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| AppError::Transcription("invalid UTF-8 in timed tokens".into()))?;
+    let mut words = Vec::new();
+    let mut current: Option<TimedText> = None;
+    for (offset, character) in text.char_indices() {
+        // Match evaluation::normalize_text's word boundaries.
+        if character.is_alphanumeric() || matches!(character, '\'' | '\u{2019}' | '\u{02bc}') {
+            for &(start_ms, end_ms) in &timestamps[offset..offset + character.len_utf8()] {
+                if start_ms < 0 || end_ms < start_ms {
+                    return Err(AppError::Transcription(
+                        "missing or invalid Whisper token timestamps".into(),
+                    ));
+                }
+                let word = current.get_or_insert_with(|| TimedText {
+                    start_ms,
+                    end_ms,
+                    text: String::new(),
+                });
+                word.start_ms = word.start_ms.min(start_ms);
+                word.end_ms = word.end_ms.max(end_ms);
+            }
+            if let Some(word) = current.as_mut() {
+                word.text.push(character);
+            }
+        } else if let Some(word) = current.take() {
+            words.push(word);
+        }
+    }
+    if let Some(word) = current {
+        words.push(word);
+    }
+    Ok(words)
 }
 
 /// whisper.cpp reports timestamps in centiseconds (10ms units); the app stores milliseconds.
@@ -101,6 +185,61 @@ mod tests {
     fn converts_centiseconds_to_milliseconds() {
         assert_eq!(centiseconds_to_ms(0), 0);
         assert_eq!(centiseconds_to_ms(150), 1_500);
+    }
+
+    fn timed_token(bytes: &[u8], start_ms: i64, end_ms: i64) -> TimedToken {
+        TimedToken {
+            bytes: bytes.to_vec(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn word_timestamps_preserve_token_boundaries_and_silence() {
+        let tokens = [
+            timed_token(b" hel", 100, 180),
+            timed_token(b"lo", 180, 300),
+            timed_token(b",", 300, 400),
+            timed_token(b" world", 1_500, 1_900),
+        ];
+
+        let words = words_from_timed_tokens(&tokens).unwrap();
+        assert_eq!(
+            words,
+            vec![
+                TimedText {
+                    start_ms: 100,
+                    end_ms: 300,
+                    text: "hello".into(),
+                },
+                TimedText {
+                    start_ms: 1_500,
+                    end_ms: 1_900,
+                    text: "world".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn word_timestamps_reassemble_split_utf8_characters() {
+        let tokens = [
+            timed_token(b" caf\xc3", 100, 200),
+            timed_token(b"\xa9", 200, 250),
+        ];
+        let words = words_from_timed_tokens(&tokens).unwrap();
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "caf\u{e9}");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (100, 250));
+    }
+
+    #[test]
+    fn word_timestamps_reject_missing_or_reversed_intervals() {
+        for (start, end) in [(-10, 100), (100, 50)] {
+            let tokens = [timed_token(b"word", start, end)];
+            assert!(words_from_timed_tokens(&tokens).is_err());
+        }
     }
 
     /// One-off manual GPU-vs-CPU comparison for the Vulkan backend
@@ -362,9 +501,9 @@ mod tests {
             .expect("failed to decode AMI audio");
         let transcriber = WhisperCppTranscriber::load(std::path::Path::new(&model_path))
             .expect("failed to load Whisper model");
-        let segments = transcriber
-            .transcribe(&pcm, Some("en"))
-            .expect("failed to transcribe AMI audio");
+        let (segments, hypothesis_words) = transcriber
+            .run(WhisperCppTranscriber::base_params(Some("en")), &pcm, true)
+            .expect("failed to transcribe AMI audio with native word timestamps");
 
         let mut extractor =
             crate::diarization::EmbeddingExtractor::load(std::path::Path::new(&diarization_path))
@@ -419,21 +558,46 @@ mod tests {
             .join(" ");
         let wer = crate::evaluation::word_error_rate(&reference_text, &hypothesis_text).rate;
         let cer = crate::evaluation::character_error_rate(&reference_text, &hypothesis_text).rate;
-        let hypothesis_timed = segments
+        let timed_text = hypothesis_words
             .iter()
-            .map(|segment| crate::evaluation::TimedText {
-                start_ms: segment.start_ms,
-                end_ms: segment.end_ms,
-                text: segment.text.clone(),
-            })
-            .collect::<Vec<_>>();
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Never allow missing token timings to drop words from the score.
+        // Do not print either transcript when this check fails.
+        assert!(
+            crate::evaluation::normalize_text(&timed_text)
+                == crate::evaluation::normalize_text(&hypothesis_text),
+            "native timing must cover every decoded word"
+        );
         let (aligned_reference, aligned_hypothesis) =
-            align_ami_words(&reference.words, &hypothesis_timed);
+            align_ami_words(&reference.words, &hypothesis_words);
         let boundaries =
             crate::evaluation::boundary_metrics(&aligned_reference, &aligned_hypothesis);
+        assert!(
+            boundaries.compared_segments > 0,
+            "no aligned word boundaries"
+        );
         let duplicate_rate = boundaries.duplicate_count as f64
-            / hypothesis_timed.len().saturating_sub(1).max(1) as f64;
+            / segments.len().saturating_sub(1).max(1) as f64;
         let max_timestamp_drift_ms = boundaries.max_drift_ms;
+        // Report the worst boundary without logging recognized/reference text.
+        if let Some((index, (expected, actual))) = aligned_reference
+            .iter()
+            .zip(&aligned_hypothesis)
+            .enumerate()
+            .max_by_key(|(_, (expected, actual))| {
+                expected
+                    .start_ms
+                    .abs_diff(actual.start_ms)
+                    .max(expected.end_ms.abs_diff(actual.end_ms))
+            })
+        {
+            println!(
+                "ami worst boundary: pair={index}, reference={}..{} ms, actual={}..{} ms",
+                expected.start_ms, expected.end_ms, actual.start_ms, actual.end_ms
+            );
+        }
 
         println!(
             "ami metrics: segments={}, clusters={}, wer={wer:.4}, cer={cer:.4}, der={:.4}, word_region_der={:.4}, missed_ms={}, false_alarm_ms={}, confusion_ms={}, uncertain={:.4}, duplicates={duplicate_rate:.4}, aligned_boundaries={}/{}, max_drift_ms={max_timestamp_drift_ms}",
@@ -867,7 +1031,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     fn align_ami_words(
         words: &[AmiWord],
-        segments: &[crate::evaluation::TimedText],
+        hypothesis_words: &[crate::evaluation::TimedText],
     ) -> (
         Vec<crate::evaluation::TimedText>,
         Vec<crate::evaluation::TimedText>,
@@ -881,22 +1045,15 @@ mod tests {
             })
             .filter(|word| !word.text.is_empty())
             .collect::<Vec<_>>();
-        let mut hypothesis = Vec::new();
-        for segment in segments {
-            let tokens = crate::evaluation::normalize_text(&segment.text)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            let count = tokens.len().max(1) as i64;
-            let duration = segment.end_ms - segment.start_ms;
-            for (index, token) in tokens.into_iter().enumerate() {
-                hypothesis.push(crate::evaluation::TimedText {
-                    start_ms: segment.start_ms + duration * index as i64 / count,
-                    end_ms: segment.start_ms + duration * (index as i64 + 1) / count,
-                    text: token,
-                });
-            }
-        }
+        let hypothesis = hypothesis_words
+            .iter()
+            .map(|word| crate::evaluation::TimedText {
+                start_ms: word.start_ms,
+                end_ms: word.end_ms,
+                text: crate::evaluation::normalize_text(&word.text),
+            })
+            .filter(|word| !word.text.is_empty())
+            .collect::<Vec<_>>();
         let mut costs = vec![vec![0usize; hypothesis.len() + 1]; reference.len() + 1];
         for (i, row) in costs.iter_mut().enumerate() {
             row[0] = i;
@@ -1044,16 +1201,49 @@ mod tests {
             end_ms: 300,
             text: "hello".into(),
         }];
-        let hypothesis = vec![crate::evaluation::TimedText {
-            start_ms: 0,
-            end_ms: 400,
-            text: "extra hello".into(),
-        }];
+        let hypothesis = vec![
+            crate::evaluation::TimedText {
+                start_ms: 0,
+                end_ms: 50,
+                text: "extra".into(),
+            },
+            crate::evaluation::TimedText {
+                start_ms: 100,
+                end_ms: 300,
+                text: "hello".into(),
+            },
+        ];
         let (reference, aligned) = align_ami_words(&words, &hypothesis);
         assert_eq!(reference.len(), 1);
         assert_eq!(aligned.len(), 1);
         assert_eq!(aligned[0].text, "hello");
-        assert_eq!((aligned[0].start_ms, aligned[0].end_ms), (200, 400));
+        assert_eq!((aligned[0].start_ms, aligned[0].end_ms), (100, 300));
+        assert_eq!(
+            crate::evaluation::boundary_metrics(&reference, &aligned).max_drift_ms,
+            0
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn ami_word_alignment_keeps_out_of_tolerance_native_timestamps() {
+        let words = vec![AmiWord {
+            speaker: "A".into(),
+            start_ms: 100,
+            end_ms: 300,
+            text: "hello".into(),
+        }];
+        let hypothesis = vec![TimedText {
+            start_ms: 1_380,
+            end_ms: 1_580,
+            text: "hello".into(),
+        }];
+        let (reference, aligned) = align_ami_words(&words, &hypothesis);
+
+        assert_eq!(
+            crate::evaluation::boundary_metrics(&reference, &aligned).max_drift_ms,
+            1_280
+        );
     }
 
     /// Deterministic PRNG-based white noise, scaled to hit a target SNR against the
