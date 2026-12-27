@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -27,7 +27,7 @@ jobs:
       # src-tauri/Cargo.toml) needs a Vulkan SDK newer than this distro ships
       # (verified by a real failed build locally against Ubuntu 22.04's
       # package). LunarG's own repository, keyed off the runner's actual
-      # codename since `ubuntu-latest` can move (currently noble/24.04).
+      # codename to match the Linux E2E and release jobs (Jammy).
       - name: Install Vulkan SDK
         run: |
           set -euo pipefail
@@ -100,6 +100,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Prepare bundled Whisper models (checksum verified)
         run: pnpm models:prepare
+      # ort-sys rc.10 walks three ancestors of OUT_DIR. Depending on Cargo,
+      # its DLL target is release or release/build, plus examples and deps.
+      - name: Prepare ONNX Runtime DLL destinations
+        shell: pwsh
+        run: |
+          foreach ($base in @('release', 'release/build')) {
+            foreach ($dir in @('examples', 'deps')) {
+              New-Item -ItemType Directory -Force -Path "src-tauri/target/$base/$dir" | Out-Null
+            }
+          }
       - name: Build the desktop installer (E2E test build - embedded WebDriver plugin included)
         env:
           VITE_WDIO_E2E: "true"

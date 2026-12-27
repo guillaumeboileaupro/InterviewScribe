@@ -61,6 +61,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Prepare bundled Whisper model (checksum verified)
         run: pnpm models:prepare
+      # ort-sys rc.10 walks three ancestors of OUT_DIR. Depending on Cargo,
+      # its DLL target is release or release/build, plus examples and deps.
+      - name: Prepare ONNX Runtime DLL destinations
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          foreach ($base in @('release', 'release/build')) {
+            foreach ($dir in @('examples', 'deps')) {
+              New-Item -ItemType Directory -Force -Path "src-tauri/target/$base/$dir" | Out-Null
+            }
+          }
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

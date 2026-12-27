@@ -1,15 +1,19 @@
 name: Nightly qualification
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
   schedule:
-    - cron: "17 2 * * *"
+    # Explicit weekdays reactivate the inactive schedule at the same daily time.
+    - cron: "17 2 * * 0-6"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-qualification
+  group: nightly-qualification-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,6 +30,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf cmake clang libasound2-dev unzip
+      - name: Install Vulkan SDK
+        run: |
+          set -euo pipefail
+          codename=$(lsb_release -cs)
+          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc > /dev/null
+          sudo wget -qO "/etc/apt/sources.list.d/lunarg-vulkan-$codename.list" "https://packages.lunarg.com/vulkan/lunarg-vulkan-$codename.list"
+          sudo apt-get update
+          sudo apt-get install -y vulkan-sdk
+          echo "VULKAN_SDK=/usr" >> "$GITHUB_ENV"
+      - name: Verify Vulkan compiler and headers
+        run: |
+          glslc --version
+          test -f "$VULKAN_SDK/include/vulkan/vulkan.h"
       - run: pnpm install --frozen-lockfile
       - uses: actions/cache@v4
         with:
@@ -49,6 +66,7 @@ jobs:
           echo 'bf667abb1a8811ef3ed96f8838abc895122f717242b3679f9efb91394f3fe5fd  '${RUNNER_TEMP}'/interviewscribe-corpus/french.ogg' | sha256sum --check
           unzip -q "$RUNNER_TEMP/interviewscribe-corpus/annotations.zip" -d "$RUNNER_TEMP/interviewscribe-corpus/annotations"
       - name: Generate deterministic corpus fixtures
+        id: corpus_fixtures
         run: |
           set -euo pipefail
           words=$(find "$RUNNER_TEMP/interviewscribe-corpus/annotations" -name 'ES2002a.A.words.xml' -print -quit)
@@ -56,21 +74,29 @@ jobs:
           pnpm corpus:prepare "$RUNNER_TEMP/interviewscribe-corpus/ami.wav" "$(dirname "$words")"
       - name: Run public French WER/CER qualification
         env:
-          INTERVIEWSCRIBE_TEST_MODEL: src-tauri/resources/models/ggml-large-v3-turbo-q5_0.bin
+          INTERVIEWSCRIBE_TEST_MODEL: ${{ github.workspace }}/src-tauri/resources/models/ggml-large-v3-turbo-q5_0.bin
           INTERVIEWSCRIBE_TEST_WAV: ${{ runner.temp }}/interviewscribe-corpus/french.ogg
         run: |
-          set -o pipefail
+          set -euo pipefail
+          for path in "$INTERVIEWSCRIBE_TEST_MODEL" "$INTERVIEWSCRIBE_TEST_WAV"; do
+            test -s "$path" || { echo "::error::Missing or empty qualification input: $path"; exit 1; }
+          done
           cargo test --release --manifest-path src-tauri/Cargo.toml whisper_public_french_quality_thresholds -- --ignored --nocapture 2>&1 | tee public-french-metrics.log
       - name: Run AMI WER/CER/DER qualification
+        if: ${{ !cancelled() && steps.corpus_fixtures.outcome == 'success' }}
         env:
-          INTERVIEWSCRIBE_TEST_MODEL: src-tauri/resources/models/ggml-large-v3-turbo-q5_0.bin
-          INTERVIEWSCRIBE_TEST_DIARIZATION_MODEL: src-tauri/resources/models/wespeaker_en_voxceleb_CAM++.onnx
-          INTERVIEWSCRIBE_TEST_WAV: tests/corpus/generated/multi-clean-4.wav
-          INTERVIEWSCRIBE_TEST_AMI_REFERENCE: tests/corpus/generated/ami-reference.json
+          INTERVIEWSCRIBE_TEST_MODEL: ${{ github.workspace }}/src-tauri/resources/models/ggml-large-v3-turbo-q5_0.bin
+          INTERVIEWSCRIBE_TEST_DIARIZATION_MODEL: ${{ github.workspace }}/src-tauri/resources/models/wespeaker_en_voxceleb_CAM++.onnx
+          INTERVIEWSCRIBE_TEST_WAV: ${{ github.workspace }}/tests/corpus/generated/multi-clean-4.wav
+          INTERVIEWSCRIBE_TEST_AMI_REFERENCE: ${{ github.workspace }}/tests/corpus/generated/ami-reference.json
         run: |
-          set -o pipefail
+          set -euo pipefail
+          for path in "$INTERVIEWSCRIBE_TEST_MODEL" "$INTERVIEWSCRIBE_TEST_DIARIZATION_MODEL" "$INTERVIEWSCRIBE_TEST_WAV" "$INTERVIEWSCRIBE_TEST_AMI_REFERENCE"; do
+            test -s "$path" || { echo "::error::Missing or empty qualification input: $path"; exit 1; }
+          done
           cargo test --release --manifest-path src-tauri/Cargo.toml ami_four_speaker_quality_metrics -- --ignored --nocapture 2>&1 | tee ami-metrics.log
       - name: Run synthetic one-hour performance qualification
+        if: ${{ !cancelled() && steps.corpus_fixtures.outcome == 'success' }}
         run: |
           set -o pipefail
           cargo test --release --manifest-path src-tauri/Cargo.toml synthetic_one_hour_stream_stays_bounded_without_losing_samples -- --nocapture 2>&1 | tee performance-metrics.log
